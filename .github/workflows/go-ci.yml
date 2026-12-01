@@ -1,0 +1,47 @@
+name: Go CI
+
+# ★ 为什么需要（2026-11-30 审计轮实测）：
+#   本仓此前唯一的 CI（release.yml）只做 conformance / 跨平台构建 / 发布，
+#   **没有任何测试调用** ⇒ 仓内 60 个 Go 测试文件 **从未在 CI 上跑过**
+#   ⇒ CI 每次都绿，但绿色**什么也没验证**。
+#   审计证据：主仓 `make subrepo-ci-audit` 读数（本仓 = CI_WITHOUT_TESTS）。
+#
+# ★ 实测基线（本机 2026-11-30）：
+#   `go test -short -count=1 ./...` ⇒ **10 个包全 ok / 0 失败**
+#   （本仓无 dockertest/testcontainers ⇒ 不需要额外的跳过开关）
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: go-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: go test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          # ★ go.mod 要求 go 1.27.2 ⇒ 版本不得低于此
+          go-version: '1.27'
+          cache: true
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: go test
+        run: go test -short -count=1 ./...
