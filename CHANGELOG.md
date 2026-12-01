@@ -6,6 +6,52 @@
 
 ---
 
+## [Unreleased] - 2026-12-01 · 配置所有权可自愈（失锁不再需要重启进程）
+
+### 🔧 Changed
+- **失锁从终态变成可恢复**：配置锁挂在一条**物理会话**上，数据库容器被重建
+  （或会话被重置）时，会话连同 advisory 锁一起消失。此前 `configOwner.lost`
+  一旦置位就永不清除、锁永不重取 ⇒ 该实例的配置面永久 503，**唯一恢复手段
+  是重启进程**。
+  - 现在 `Store.AcquireConfigOwnership` 在发现旧所有者已失锁时，先释放那条
+    失效会话，再用**同一条非阻塞 try-lock** 重新竞争。
+  - ★ **活着的对端不会被挤掉**：try-lock 失败即 `ErrConfigHeldByPeer`，
+    本实例继续当 standby。抢锁成功与「双写」不可能同时发生。
+  - 新的错误分层：`ErrConfigHeldByPeer`（别人持锁，可等待）与其余
+    `ErrConfigInactive`（连接不可用、池太小、历史表非事务型、方言不支持
+    —— 配置故障，等不出来）区分开；启动时只对前者转 standby，其余仍然
+    快速失败，避免用 standby 掩盖坏部署。
+- **新增进程内所有权监督器**（`internal/core/config_supervisor.go`）：监听
+  所有权信号，锁丢了就重新竞争（退避 1s→10s 封顶），拿到锁后重建内存里的
+  配置索引。锁空着时接管延迟 ≤10s。
+- **standby 实例不再退出**：拿不到锁的实例留在进程里当 standby（配置面 503，
+  进程健康），等对端释放锁后接管。此前第二个实例直接退出 ⇒ 容器反复重启
+  （211 上 k3s 的 goacos pod RestartCount=5，`server exited: configuration
+  instance is not database-active`）。
+- **命名清理循环的守卫**：`time.NewTicker` 在非正周期上 panic，而 panic
+  发生在后台 goroutine 里 ⇒ 直接杀掉整个进程。未设清理周期时改为关闭该
+  循环并告警，不再带走进程。
+
+### 🧪 Tests
+- `internal/core/config_supervisor_test.go`：4 项判据（失锁后接管、他人持锁
+  时继续重试且不重建索引、进程停止时监督器跟着停、索引重建失败不带走监督器）。
+- `internal/storage/config_owner_recovery_integration_test.go`：2 项判据
+  （数据库把会话连同锁一起带走后能接管并恢复配置面；接管**绝不**挤掉活着的
+  对端）。
+- `internal/api/config_recovery_integration_test.go`：1 项端到端判据
+  （配置面 200 → 锁被带走 → 503 → 无人工干预 → 200）。
+- `internal/app/standby_integration_test.go`：1 项进程级判据（第二个实例留在
+  进程里当 standby，对端释放锁后自己接管）。
+- `internal/core/sweeper_test.go`：1 项判据（未设清理周期不得带走进程），
+  用**子进程**观测——后台 goroutine 里的 panic 同一个进程内的测试看不见。
+- `scripts/mutation-check-config-ownership-recovery.sh`：5 个变异台
+  （失锁退回终态、監督器只试一次、未持锁就重建索引、启动不再 standby、
+  拆掉清理循环守卫），每个都必须由具名判据打红；带阳性对照（判据在未变异
+  的树上必须先绿）。
+- 归档：`docs/changelogs/2026-12-01-config-ownership-recovery.md`。
+
+---
+
 ## [Unreleased] - 2026-11-11 · 接入 rule 71 统一日志标准
 
 ### ✨ Added

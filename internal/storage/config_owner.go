@@ -15,6 +15,18 @@ import (
 
 var ErrConfigInactive = errors.New("configuration instance is not database-active")
 
+// ErrConfigHeldByPeer says the database-level config lock is currently held
+// by another live instance. It is the one reason for ErrConfigInactive that
+// waiting can fix: this process may take the lock over as soon as the peer
+// releases it. Every other reason (no usable connection, a pool too small to
+// reserve a config session, a non-transactional history table, an unsupported
+// dialect) is a configuration fault that retrying cannot repair.
+//
+// The distinction matters at start-up: "the peer owns it" means serve as a
+// standby and wait, while the rest must fail fast instead of hiding a broken
+// deployment behind a standby that never becomes active.
+var ErrConfigHeldByPeer = errors.New("configuration lock is held by another instance")
+
 // One database-local advisory key, held by the same physical connection as
 // every config transaction. No heartbeat, process label or second registry.
 const configAdvisoryKey int64 = 0x676f61636f73
@@ -49,14 +61,36 @@ func (o *configOwner) discard() {
 	_ = o.conn.Raw(func(any) error { return driver.ErrBadConn })
 	_ = o.conn.Close()
 }
+
+// AcquireConfigOwnership makes this process the owner of the database-level
+// config lock.
+//
+// The lock lives on one physical session, so a database restart or a session
+// reset destroys it without anybody asking. The instance that owned it then
+// cannot serve the config plane: every read and write is fenced by the
+// ownership check and fails closed. That state used to be terminal — the
+// lost flag was never cleared and the lock was never taken again, so the
+// only recovery was restarting the process.
+//
+// A lost owner is therefore released and taken over here. The take-over uses
+// the same non-blocking try-lock as the first attempt, so a live peer that
+// owns the lock is never displaced: the loser stays a standby and can try
+// again later.
 func (s *Store) AcquireConfigOwnership(ctx context.Context) error {
 	s.configOwnerMu.Lock()
 	defer s.configOwnerMu.Unlock()
 	if o := s.configOwner.Load(); o != nil {
-		if o.lost.Load() {
-			return ErrConfigInactive
+		if !o.lost.Load() {
+			return s.CheckConfigOwnership(ctx)
 		}
-		return s.CheckConfigOwnership(ctx)
+		// The previous owner lost the lock. Its session has to go before the
+		// lock can be taken again: an advisory lock belongs to the session
+		// that took it, so a stale session would keep holding it and this
+		// process would fence itself out of its own database forever.
+		if !s.releaseStaleOwner(ctx, o) {
+			return fmt.Errorf("%w: previous owner session still busy", ErrConfigInactive)
+		}
+		s.configOwner.Store(nil)
 	}
 	// Reserve a physical config session while retaining pool capacity for
 	// fresh auth/registry checks that run before config admission.
@@ -85,9 +119,13 @@ func (s *Store) AcquireConfigOwnership(ctx context.Context) error {
 	} else {
 		e = ErrConfigInactive
 	}
-	if e != nil || !acquired {
+	if e != nil {
 		o.discard()
-		return ErrConfigInactive
+		return fmt.Errorf("%w: %w", ErrConfigInactive, e)
+	}
+	if !acquired {
+		o.discard()
+		return fmt.Errorf("%w: %w", ErrConfigInactive, ErrConfigHeldByPeer)
 	}
 	if s.dialect == DialectMySQL {
 		// Existing CREATE TABLE IF NOT EXISTS cannot repair a legacy MyISAM
@@ -101,6 +139,26 @@ func (s *Store) AcquireConfigOwnership(ctx context.Context) error {
 	}
 	s.configOwner.Store(o)
 	return nil
+}
+
+// releaseStaleOwner gives up the session of an owner that lost the lock.
+//
+// It waits for an in-flight config transaction to unwind first: that
+// transaction's own defer path discards the session, and closing a session
+// under a live transaction would turn a fenced write into an unrelated I/O
+// error. A session that cannot be released in time is reported as busy, so
+// the caller keeps the old owner around and tries again later.
+func (s *Store) releaseStaleOwner(ctx context.Context, o *configOwner) bool {
+	select {
+	case <-o.sem:
+		defer func() { o.sem <- struct{}{} }()
+	case <-ctx.Done():
+		return false
+	case <-time.After(5 * time.Second):
+		return false
+	}
+	o.discard()
+	return true
 }
 func (s *Store) verifyConfigOwner(ctx context.Context, o *configOwner, tx *sql.Tx) error {
 	if o == nil || o.lost.Load() {

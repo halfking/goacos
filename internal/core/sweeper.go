@@ -14,6 +14,13 @@ import (
 // EphemeralDeleteAfterMs (mirrors the Nacos 15s/30s defaults). The loop is
 // idempotent, so several goacos replicas may run it concurrently.
 func StartNamingSweeper(ctx context.Context, st *storage.Store, cfg *config.Config) {
+	if cfg == nil || cfg.SweepInterval <= 0 {
+		// A missing sweep interval must not take the process down: the ticker
+		// panics on a non-positive interval, and this loop is a background
+		// nicety, not a reason to lose the whole config instance.
+		slog.Warn("naming sweeper disabled: sweep interval is not positive")
+		return
+	}
 	go func() {
 		t := time.NewTicker(cfg.SweepInterval)
 		defer t.Stop()

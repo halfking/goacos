@@ -47,8 +47,21 @@ func RunServer(cfg *config.Config) error {
 
 	hub, err := core.NewConfigHub(openCtx, st)
 	if err != nil {
-		return err
+		if !errors.Is(err, storage.ErrConfigHeldByPeer) {
+			return err
+		}
+		// Another live instance owns the database-level config lock. This
+		// process stays up as a standby: the config plane answers 503 until
+		// it takes the lock over, and the supervisor below takes it over as
+		// soon as the peer releases it. Any other reason for an inactive
+		// config instance is a deployment fault and must fail fast.
+		hub = core.NewStandbyConfigHub(st)
+		slog.Warn("config lock held by another instance; serving as standby")
 	}
+	// The config lock lives on one database session. A database restart or a
+	// session reset destroys it, and without this supervisor the only
+	// recovery would be restarting the process.
+	core.StartConfigOwnershipSupervisor(ctx, st, hub)
 	auth := core.NewAuthService(cfg, st)
 
 	// The gateway is built before the API server so a routing or certificate

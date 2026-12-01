@@ -39,6 +39,42 @@ func NewConfigHub(ctx context.Context, st *storage.Store) (*ConfigHub, error) {
 	slog.Info("database-active config hub preloaded", "entries", len(entries))
 	return h, nil
 }
+
+// NewStandbyConfigHub returns a hub for a process that does not own the
+// database-level config lock yet.
+//
+// The hub stays empty on purpose: the previous index was loaded through a
+// session the database has since dropped, so it cannot be trusted. The
+// standby still fails closed on every config read — the store owns that
+// decision — but the process stays up and can take the lock over later,
+// rebuilding the index in place through Reload.
+func NewStandbyConfigHub(st *storage.Store) *ConfigHub {
+	return &ConfigHub{md5s: map[ConfigKey]string{}, watchers: map[ConfigKey]map[chan struct{}]struct{}{}, store: st}
+}
+
+// Reload re-reads the config index into the in-process hub.
+//
+// It is called after this process takes the database-level config lock over
+// again: the index of the previous ownership generation was read through a
+// session that the database dropped, so it may be stale.
+func (h *ConfigHub) Reload(ctx context.Context) error {
+	if h == nil || h.store == nil {
+		return storage.ErrConfigInactive
+	}
+	entries, e := h.store.ConfigMD5Index(ctx)
+	if e != nil {
+		return e
+	}
+	next := make(map[ConfigKey]string, len(entries))
+	for _, v := range entries {
+		next[ConfigKey{v.Tenant, v.Group, v.DataID}] = v.MD5
+	}
+	h.mu.Lock()
+	h.md5s = next
+	h.mu.Unlock()
+	slog.Info("database-active config hub reloaded", "entries", len(entries))
+	return nil
+}
 func (h *ConfigHub) Md5(ctx context.Context, k ConfigKey) (string, error) {
 	if h == nil || h.store == nil {
 		return "", storage.ErrConfigInactive
